@@ -1,0 +1,55 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Local databases and backups
+*.db
+*.sqlite
+*.sqlite3
+*.db-*
+*.sqlite-*
+*.backup*
+*.memory-backup
+*.working-backup
+*.before-*
+
+# macOS
+.DS_Store
+
+# Frontend dependencies and builds
+node_modules/
+dist/
+
+# Logs
+*.log
+
+# ZEUS private workspace
+agent_workspace/
+
+# Old backups
+*.backup
+*.backup*
+*.memory-backup
+*.working-backup
+*.pre-multichat
+*.before-*
+
+# Frontend generated files
+frontend/node_modules/
+frontend/dist/
+frontend/.DS_Store
+
+# Test files
+zeus_test.txt
+
+# Historical upgrade bundles (already merged into app.py)
+zeus-auto-memory-upgrade/
+zeus-day2-upgrade/
