@@ -3,6 +3,7 @@ import { useState, useEffect, useRef } from 'react'
 import {
   Send,
   Mic,
+  Volume2,
   Plus,
   Activity,
   Cpu,
@@ -35,6 +36,11 @@ function App() {
   const [conversations, setConversations] = useState([])
   const [activeConversationId, setActiveConversationId] = useState('main')
   const [historyLoading, setHistoryLoading] = useState(true)
+  const [recording, setRecording] = useState(false)
+  const [transcribing, setTranscribing] = useState(false)
+  const [speakReplies, setSpeakReplies] = useState(false)
+  const mediaRecorderRef = useRef(null)
+  const audioChunksRef = useRef([])
 
   const messagesEndRef = useRef(null)
 
@@ -237,6 +243,7 @@ function App() {
           content: data.assistant
         }
       ])
+      if (speakReplies) speakText(data.assistant)
       await refreshConversations()
 
     } catch (error) {
@@ -250,6 +257,58 @@ function App() {
     } finally {
       setLoading(false)
     }
+  }
+
+
+  async function toggleRecording() {
+    if (recording) {
+      mediaRecorderRef.current?.stop()
+      setRecording(false)
+      return
+    }
+    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+      alert('Voice recording is not supported in this browser. Try Chrome or Safari on your Mac.')
+      return
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : ''
+      const recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined)
+      mediaRecorderRef.current = recorder
+      audioChunksRef.current = []
+      recorder.ondataavailable = event => {
+        if (event.data.size) audioChunksRef.current.push(event.data)
+      }
+      recorder.onstop = async () => {
+        stream.getTracks().forEach(track => track.stop())
+        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' })
+        if (!blob.size) { alert('No audio was recorded. Please try again.'); return }
+        const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : blob.type.includes('wav') ? 'wav' : 'webm'
+        const form = new FormData()
+        form.append('file', blob, `zeus-recording.${ext}`)
+        setTranscribing(true)
+        try {
+          const response = await fetch('/api/voice/transcribe', { method: 'POST', body: form })
+          const data = await response.json()
+          if (!response.ok) throw new Error(data.detail || 'Transcription failed')
+          setInput(data.text || '')
+        } catch (error) {
+          alert(`ZEUS voice error: ${error.message}`)
+        } finally { setTranscribing(false) }
+      }
+      recorder.start()
+      setRecording(true)
+    } catch (error) {
+      alert(`Could not access your microphone: ${error.message}`)
+    }
+  }
+
+  function speakText(text) {
+    if (!('speechSynthesis' in window)) { alert('Speech output is not supported in this browser.'); return }
+    window.speechSynthesis.cancel()
+    const utterance = new SpeechSynthesisUtterance(text)
+    utterance.rate = 1
+    window.speechSynthesis.speak(utterance)
   }
 
   async function clearChat() {
@@ -551,10 +610,22 @@ function App() {
               <button
                 type="button"
                 className="mic-button"
-                title="Voice input coming soon"
-                disabled
+                title={recording ? 'Stop recording' : transcribing ? 'Transcribing locally...' : 'Start voice recording'}
+                onClick={toggleRecording}
+                disabled={loading || transcribing}
+                style={{ color: recording ? '#ef4444' : undefined, opacity: transcribing ? 0.6 : 1 }}
               >
                 <Mic size={19} />
+              </button>
+              <button
+                type="button"
+                className="mic-button"
+                title={speakReplies ? 'Turn spoken replies off' : 'Turn spoken replies on'}
+                onClick={() => setSpeakReplies(value => !value)}
+                aria-label="Toggle spoken replies"
+                style={{ color: speakReplies ? '#22c55e' : undefined }}
+              >
+                <Volume2 size={19} />
               </button>
 
               <button
@@ -576,7 +647,7 @@ function App() {
 
           <footer className="dashboard-footer">
             <span>ZEUS PERSONAL AI SYSTEM</span>
-            <span>VERSION 0.1.0 · LOCAL MODE</span>
+            <span>VERSION 1.0.0 · LOCAL MODE</span>
           </footer>
 
         </section>

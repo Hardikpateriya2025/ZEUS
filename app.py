@@ -5,6 +5,7 @@ import uuid
 import json
 import math
 import ast
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from pydantic import BaseModel, Field
 app = FastAPI(
     title="ZEUS",
     description="Local Personal AI Assistant",
-    version="0.9.0",
+    version="1.0.0",
 )
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http" + "://" + "127.0.0.1:11434")
@@ -235,7 +236,7 @@ async def home():
     return {
         "name": "ZEUS",
         "status": "online",
-        "version": "0.9.0",
+        "version": "1.0.0",
         "model": MODEL,
         "message": "ZEUS agent intelligence is ready.",
     }
@@ -874,11 +875,54 @@ async def get_agent_activity(limit: int = 50):
     return {"activity": [dict(row) for row in rows]}
 
 
+
+
+# ZEUS Day 4: local voice transcription
+@app.post("/api/voice/transcribe")
+async def transcribe_voice(file: UploadFile = File(...)):
+    filename = Path(file.filename or "recording.webm").name
+    suffix = Path(filename).suffix.lower()
+    if suffix not in {".webm", ".wav", ".mp3", ".m4a", ".mp4", ".ogg", ".flac"}:
+        raise HTTPException(status_code=400, detail="Unsupported audio format.")
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="The audio recording is empty.")
+    if len(raw) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Audio recording must be 20 MB or smaller.")
+    try:
+        import mlx_whisper
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="Local voice support is not installed. Run the Day 4 installer.") from exc
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp:
+            temp.write(raw)
+            temp_path = temp.name
+        from starlette.concurrency import run_in_threadpool
+        result = await run_in_threadpool(
+            mlx_whisper.transcribe, temp_path,
+            path_or_hf_repo="mlx-community/whisper-base-mlx"
+        )
+        transcript = (result.get("text") or "").strip()
+        if not transcript:
+            raise HTTPException(status_code=422, detail="No speech was detected. Please try again.")
+        return {"text": transcript, "engine": "MLX Whisper (local)", "language": result.get("language")}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Local transcription failed: {str(exc)[:300]}") from exc
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
 @app.get("/api/info")
 async def assistant_info():
     return {
         "assistant": "ZEUS",
-        "version": "0.9.0",
+        "version": "1.0.0",
         "runtime": "Ollama",
         "model": MODEL,
         "backend": "FastAPI",
@@ -891,4 +935,7 @@ async def assistant_info():
         "embedding_model": EMBED_MODEL,
         "agent_tools": True,
         "agent_approval_required": True,
+        "voice_input": True,
+        "voice_engine": "MLX Whisper (local)",
+        "voice_output": "Browser speech synthesis",
     }
