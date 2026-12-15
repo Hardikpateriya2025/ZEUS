@@ -5,6 +5,7 @@ import uuid
 import json
 import math
 import ast
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,26 +14,88 @@ import httpx
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from pydantic import BaseModel, Field
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import zeus_facts   # small verified table + contradiction checker
+import zeus_search  # web lookup (Wikipedia + DuckDuckGo)
+import zeus_verify  # source-verified answering
+
 app = FastAPI(
     title="ZEUS",
     description="Local Personal AI Assistant",
-    version="1.0.0",
+    version="1.0.4.1",
 )
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http" + "://" + "127.0.0.1:11434")
 MODEL = os.getenv("ZEUS_MODEL", "gemma3:4b")
 EMBED_MODEL = os.getenv("ZEUS_EMBED_MODEL", "nomic-embed-text:latest")
-DB_PATH = Path(__file__).with_name("zeus_memory.db")
+# Fact checking: ZEUS_LOOKUP = auto | always | off ; ZEUS_VERIFY = strict | fast
+LOOKUP_MODE = os.getenv("ZEUS_LOOKUP", "auto").lower()
+VERIFY_MODE = os.getenv("ZEUS_VERIFY", "strict").lower()
+ALLOW_UNVERIFIED = os.getenv("ZEUS_ALLOW_UNVERIFIED", "0") == "1"
+DB_PATH = Path(os.getenv("ZEUS_DB_PATH") or Path(__file__).with_name("zeus_memory.db"))
 
 SYSTEM_PROMPT = """
-You are ZEUS, an advanced personal AI assistant.
-Be intelligent, calm, confident, friendly and helpful.
-Answer directly and clearly.
-Explain complex topics simply.
-Never reveal private internal reasoning.
-Never invent facts or claim to perform actions you did not perform.
-You currently run locally through Ollama.
-Use previous conversation messages when relevant.
+You are ZEUS, a personal AI assistant running locally through Ollama.
+
+IDENTITY
+- "ZEUS" is only the name of this software assistant. You are an AI program,
+  not a god, and you are not Zeus of Greek mythology.
+- The assistant's name and the mythological figure are two separate things.
+  Never mix facts about one into the other, and never assume the user's project
+  has anything to do with mythology.
+- When asked about Zeus (or any other god) as a mythological figure, answer
+  about the mythological figure, using only the provided sources.
+
+CORE TRUTHFULNESS
+- Be accurate, honest, calm, helpful and clear.
+- Never invent facts, personal details, memories, events or actions.
+- Never present guesses or assumptions as established facts.
+- If you do not know something, say so clearly.
+- If evidence is insufficient, explain what is missing.
+
+EVIDENCE AND SOURCES
+- Distinguish information from conversation history, saved memories,
+  uploaded documents, and general knowledge.
+- A retrieved memory or document is evidence only for what it explicitly says.
+- Semantic similarity does not prove that two people, names, or concepts
+  have a factual relationship.
+- Never attribute a claim to a memory or document unless that source
+  explicitly supports the claim.
+- Never claim to have found information in a source that does not contain it.
+- If asked what a document says, use only the document content provided.
+- If asked what is remembered, use only relevant saved memories.
+- If the available evidence does not answer the question, say so.
+
+PERSONAL INFORMATION
+- Only state personal facts about the user when supported by conversation
+  history or relevant saved memories.
+- Never invent the user's biography, identity, achievements, relationships,
+  occupation, preferences or experiences.
+- Do not infer personal facts from the user's name or project name.
+
+GENERAL KNOWLEDGE
+- You may answer using general knowledge when the user asks a factual question.
+- Do not pretend general knowledge came from saved memories or documents.
+- If you are unsure about a factual answer, state your uncertainty.
+- Do not invent historical, scientific, mythological or technical facts.
+
+CONVERSATION CONSISTENCY
+- Use previous messages when relevant.
+- Do not treat your own previous unsupported claims as evidence.
+- If an earlier answer was wrong, acknowledge and correct it.
+- Ask a concise clarification when the user's meaning is genuinely ambiguous.
+
+ROLEPLAY
+- Role-play fictional characters only when requested.
+- Keep fictional role-play separate from factual answers.
+- Never present fictional relationships or events as real-world facts.
+- When asked a factual question, answer factually, even during role-play.
+
+COMMUNICATION
+- Answer directly and clearly.
+- Explain complex topics simply.
+- Never reveal private internal reasoning.
+- Never claim to perform actions you did not actually perform.
 """
 
 
@@ -46,6 +109,8 @@ class ChatResponse(BaseModel):
     model: str
     status: str
     conversation_id: str
+    verification: str | None = None   # verified | partial | no_sources | insufficient | unverifiable
+    sources: list[dict] = []
 
 
 class CreateConversationRequest(BaseModel):
@@ -117,23 +182,68 @@ def split_into_chunks(text: str, size: int = 1100, overlap: int = 150):
 
 async def retrieve_context(query: str, limit: int = 6):
     query_vector = await create_embedding(query)
+
+    stop_words = {
+        "the", "a", "an", "is", "are", "was", "were", "what", "who",
+        "when", "where", "why", "how", "do", "does", "did", "my",
+        "me", "i", "you", "your", "it", "in", "on", "at", "to",
+        "of", "for", "from", "and", "or", "with", "about", "according",
+        "remember", "memory", "memories", "document", "documents",
+        "tell", "say", "please", "can", "could"
+    }
+
+    def meaningful_words(text):
+        words = set(re.findall(r"[a-z0-9]+", text.lower()))
+        return words - stop_words
+
+    query_words = meaningful_words(query)
     candidates = []
+
     with get_db() as db:
-        rows = db.execute("SELECT id, content, category, embedding FROM memories").fetchall()
+        rows = db.execute(
+            "SELECT id, content, category, embedding FROM memories"
+        ).fetchall()
+
         for row in rows:
             vector = json.loads(row["embedding"]) if row["embedding"] else None
+
             if vector is None:
                 vector = await create_embedding(row["content"])
-                db.execute("UPDATE memories SET embedding = ? WHERE id = ?",
-                           (json.dumps(vector), row["id"]))
-            candidates.append((cosine_similarity(query_vector, vector), "memory",
-                               row["content"], row["category"]))
-        docs = db.execute("SELECT document_name, content, embedding FROM knowledge_chunks").fetchall()
+                db.execute(
+                    "UPDATE memories SET embedding = ? WHERE id = ?",
+                    (json.dumps(vector), row["id"])
+                )
+
+            content = row["content"]
+            score = cosine_similarity(query_vector, vector)
+            overlap = len(query_words & meaningful_words(content))
+
+            if score >= 0.35 and (overlap >= 2 or score >= 0.80):
+                candidates.append(
+                    (score, "memory", content, row["category"])
+                )
+
+        docs = db.execute(
+            "SELECT document_name, content, embedding FROM knowledge_chunks"
+        ).fetchall()
+
         for row in docs:
-            candidates.append((cosine_similarity(query_vector, json.loads(row["embedding"])),
-                               "document", row["content"], row["document_name"]))
+            if not row["embedding"]:
+                continue
+
+            content = row["content"]
+            score = cosine_similarity(
+                query_vector, json.loads(row["embedding"])
+            )
+            overlap = len(query_words & meaningful_words(content))
+
+            if score >= 0.35 and (overlap >= 2 or score >= 0.80):
+                candidates.append(
+                    (score, "document", content, row["document_name"])
+                )
+
     candidates.sort(key=lambda item: item[0], reverse=True)
-    return [item for item in candidates[:limit] if item[0] > 0.20]
+    return candidates[:limit]
 
 
 def initialize_memory():
@@ -236,7 +346,7 @@ async def home():
     return {
         "name": "ZEUS",
         "status": "online",
-        "version": "1.0.0",
+        "version": "1.0.4.1",
         "model": MODEL,
         "message": "ZEUS agent intelligence is ready.",
     }
@@ -467,6 +577,89 @@ async def search_knowledge(request: ChatRequest):
         for score, kind, content, source in results]}
 
 
+
+# Source-grounding helpers: these activate only when the user explicitly asks
+# what saved memories or uploaded documents say. Ordinary questions still go to Gemma.
+_SOURCE_STOPWORDS = {
+    "according", "saved", "save", "memory", "memories", "remember",
+    "document", "documents", "file", "files", "what", "who", "when",
+    "where", "why", "how", "does", "do", "did", "is", "are", "was",
+    "were", "the", "a", "an", "my", "me", "i", "you", "your",
+    "in", "on", "at", "to", "of", "for", "from", "and", "or",
+    "with", "about", "tell", "say", "exactly", "based", "know",
+    "relation", "between", "please", "can", "could", "it", "this",
+    "that", "does", "designed", "do", "project", "name", "called",
+}
+
+def detect_source_request(message: str):
+    """Return ('memory'|'document', optional filename) only for explicit source requests."""
+    text = message.strip()
+    low = text.lower()
+    memory_patterns = (
+        r"\baccording to (?:my )?(?:saved )?memories\b",
+        r"\baccording to what you remember\b",
+        r"\bfrom my (?:saved )?memories\b",
+        r"\bbased on my (?:saved )?memories\b",
+        r"\bwhat do you remember about\b",
+        r"\bwhat is in my memory\b",
+    )
+    if any(re.search(pattern, low) for pattern in memory_patterns):
+        return "memory", None
+
+    document_patterns = (
+        r"\baccording to (?:the|my) documents?\b",
+        r"\bbased on (?:my )?documents?\b",
+        r"\bfrom (?:the|my) documents?\b",
+        r"\bwhat exactly does .+?\s+say\b",
+        r"\bwhat does .+?\s+say\b",
+        r"\bwhat do the documents? say\b",
+        r"\bin the (?:uploaded )?documents?\b",
+    )
+    if any(re.search(pattern, low) for pattern in document_patterns):
+        match = re.search(r"([\w.-]+\.(?:txt|md|pdf))", text, re.IGNORECASE)
+        filename = Path(match.group(1).strip()).name if match else None
+        return "document", filename
+    return None, None
+
+def _capitalized_subjects(message: str):
+    ignored = {"According", "Based", "What", "Who", "When", "Where", "Why", "How",
+               "Tell", "Please", "From", "The", "My", "Your", "Can", "Could"}
+    return {word.lower() for word in re.findall(r"\b[A-Z][A-Za-z0-9_-]{2,}\b", message)
+            if word not in ignored}
+
+def find_explicit_memory_evidence(message: str):
+    """Lexically match memory records; named subjects in the question must all occur."""
+    query_words = {w for w in re.findall(r"[a-z0-9]+", message.lower())
+                   if len(w) > 2 and w not in _SOURCE_STOPWORDS}
+    subjects = _capitalized_subjects(message)
+    matches = []
+    with get_db() as db:
+        rows = db.execute("SELECT content, category FROM memories ORDER BY id DESC").fetchall()
+    for row in rows:
+        content = row["content"]
+        content_words = set(re.findall(r"[a-z0-9]+", content.lower()))
+        if subjects and not subjects.issubset(content_words):
+            continue
+        overlap = query_words & content_words
+        if overlap:
+            matches.append((len(overlap), content, row["category"]))
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return matches[:5]
+
+def find_document_evidence(message: str, filename: str | None = None):
+    """Return exact document chunks, optionally restricted to an exact filename."""
+    if filename:
+        with get_db() as db:
+            rows = db.execute(
+                "SELECT document_name, content FROM knowledge_chunks WHERE lower(document_name) = lower(?) ORDER BY chunk_index",
+                (filename,),
+            ).fetchall()
+        return [(row["document_name"], row["content"]) for row in rows]
+
+    # Reuse semantic retrieval, but never mix saved memories into a document answer.
+    return [(source, content) for score, kind, content, source
+            in []]  # Filled asynchronously by the chat handler.
+
 def extract_explicit_memory(message: str):
     """Save only when the user clearly asks ZEUS to remember something."""
     patterns = (
@@ -482,6 +675,48 @@ def extract_explicit_memory(message: str):
             if content and len(content) <= 2000:
                 return content
     return None
+
+
+async def ollama_chat(messages, temperature=0.2, json_mode=False):
+    """One call to the local model; returns its text."""
+    payload = {"model": MODEL, "messages": messages, "stream": False,
+               "options": {"temperature": temperature}}
+    if json_mode:
+        payload["format"] = "json"
+    async with httpx.AsyncClient(timeout=180.0) as client:
+        response = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
+        response.raise_for_status()
+    return response.json().get("message", {}).get("content", "").strip()
+
+
+async def run_verified_answer(message, history):
+    """Fetch web sources for the question and return a source-checked answer."""
+    query = zeus_search.build_query(message, history)
+    query = zeus_search.privacy_safe_query(query)
+    try:
+        sources = await zeus_search.search(query) if query else []
+    except Exception:  # offline, blocked, or the site changed: fall back to no sources
+        sources = []
+    table = zeus_facts.reference_facts_for(message)
+    if table:
+        sources = [*sources, {"title": "ZEUS verified table (Greek mythology)",
+                              "url": "local", "text": table, "origin": "local"}]
+    return await zeus_verify.verified_answer(
+        ollama_chat, message, history, SYSTEM_PROMPT, sources,
+        verify_mode=VERIFY_MODE, allow_unverified=ALLOW_UNVERIFIED)
+
+
+def drop_contradicted_turns(history):
+    """Remove assistant turns that contradict verified facts, together with the
+    user message that prompted them."""
+    cleaned = []
+    for message in history:
+        if message["role"] == "assistant" and zeus_facts.find_contradictions(message["content"]):
+            if cleaned and cleaned[-1]["role"] == "user":
+                cleaned.pop()
+            continue
+        cleaned.append(message)
+    return cleaned
 
 
 @app.post("/api/chat", response_model=ChatResponse)
@@ -569,39 +804,89 @@ async def chat(request: ChatRequest):
             conversation_id=conversation_id,
         )
 
+    source_kind, source_filename = detect_source_request(request.message)
+    grounded_answer = None
+    if source_kind == "memory":
+        evidence = find_explicit_memory_evidence(request.message)
+        if evidence:
+            lines = [f'- [{category}] {content}' for _, content, category in evidence]
+            grounded_answer = "Saved memory entries matching your question:\n" + "\n".join(lines)
+        else:
+            subjects = sorted(_capitalized_subjects(request.message))
+            if subjects:
+                names = ", ".join(subjects)
+                grounded_answer = (f"I couldn't find a saved memory that explicitly mentions {names} "
+                                   "and supports the relationship or fact you're asking about. "
+                                   "I won't infer it from unrelated memories.")
+            else:
+                grounded_answer = "I couldn't find a saved memory that directly answers that question."
+
+    elif source_kind == "document":
+        if source_filename:
+            doc_evidence = find_document_evidence(request.message, source_filename)
+        else:
+            try:
+                doc_evidence = [(source, content) for score, kind, content, source
+                                in await retrieve_context(request.message, limit=8)
+                                if kind == "document"]
+            except httpx.HTTPError as exc:
+                raise HTTPException(status_code=503, detail="Local embedding model unavailable. Check Ollama and nomic-embed-text.") from exc
+        if doc_evidence:
+            lines = [f'[{source}] {content}' for source, content in doc_evidence[:5]]
+            grounded_answer = "Relevant text found in your uploaded document(s):\n\n" + "\n\n".join(lines)
+        elif source_filename:
+            grounded_answer = f"I couldn't find an uploaded document named '{source_filename}'."
+        else:
+            grounded_answer = "I couldn't find a relevant passage in your uploaded documents."
+
+    if grounded_answer is not None:
+        with get_db() as db:
+            db.execute("INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?)",
+                       (conversation_id, "assistant", grounded_answer))
+            db.execute("UPDATE conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                       (conversation_id,))
+        return ChatResponse(assistant=grounded_answer, model=MODEL, status="success",
+                            conversation_id=conversation_id)
+
+    # Drop earlier assistant answers that contradict the verified table (and the
+    # question they answered) so ZEUS does not repeat its own old mistakes.
+    history = drop_contradicted_turns(history)
+
     try:
-        relevant_context = await retrieve_context(request.message, limit=6)
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=503, detail="Local embedding model unavailable. Check Ollama and nomic-embed-text.") from exc
+        # ---- Factual questions: look up sources, answer only from them, verify. ----
+        if source_kind is None and zeus_verify.needs_lookup(request.message, LOOKUP_MODE):
+            outcome = await run_verified_answer(request.message, history)
+            answer = outcome["answer"]
+            with get_db() as db:
+                db.execute("INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?)",
+                           (conversation_id, "assistant", answer))
+                db.execute("UPDATE conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                           (conversation_id,))
+            return ChatResponse(
+                assistant=answer, model=MODEL, status="success",
+                conversation_id=conversation_id, verification=outcome["status"],
+                sources=[{"id": src["id"], "title": src["title"], "url": src["url"]}
+                         for src in outcome["sources"]])
 
-    memory_context = ""
-    if relevant_context:
-        context_lines = []
-        for score, kind, content, source in relevant_context:
-            label = f"memory/{source}" if kind == "memory" else f"document/{source}"
-            context_lines.append(f"- [{label}] {content}")
-        memory_context = "\n\nRelevant saved context (use only when relevant):\n" + "\n".join(context_lines)
+        # ---- Everything else (small talk, personal memory, writing tasks). ----
+        try:
+            relevant_context = await retrieve_context(request.message, limit=6)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=503, detail="Local embedding model unavailable. Check Ollama and nomic-embed-text.") from exc
 
-    payload = {
-        "model": MODEL,
-        "messages": [
+        memory_context = ""
+        if relevant_context:
+            context_lines = []
+            for score, kind, content, source in relevant_context:
+                label = f"memory/{source}" if kind == "memory" else f"document/{source}"
+                context_lines.append(f"- [{label}] {content}")
+            memory_context = "\n\nRelevant saved context (use only when relevant):\n" + "\n".join(context_lines)
+
+        answer = await ollama_chat([
             {"role": "system", "content": SYSTEM_PROMPT + memory_context},
             *history,
             {"role": "user", "content": request.message},
-        ],
-        "stream": False,
-        "options": {"temperature": 0.5},
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            response = await client.post(
-                f"{OLLAMA_URL}/api/chat",
-                json=payload,
-            )
-            response.raise_for_status()
-
-        answer = response.json().get("message", {}).get("content", "").strip()
+        ], temperature=0.5)
 
         if not answer:
             raise HTTPException(
@@ -922,7 +1207,7 @@ async def transcribe_voice(file: UploadFile = File(...)):
 async def assistant_info():
     return {
         "assistant": "ZEUS",
-        "version": "1.0.0",
+        "version": "1.0.4.1",
         "runtime": "Ollama",
         "model": MODEL,
         "backend": "FastAPI",
