@@ -1,0 +1,39 @@
+{
+  "dataset": "ZEUS Behaviour Dataset v2.2.2",
+  "total_conversations": 283,
+  "previous_dataset": "ZEUS Behaviour Dataset v2.2.1",
+  "previous_conversations": 271,
+  "preserved_previous_examples": 283,
+  "targeted_refinements": [
+    276,
+    280,
+    282
+  ],
+  "new_conversations": 0,
+  "new_category": "genuine_multi_turn_context_and_workflow_examples",
+  "new_example_message_count": "Each new conversation contains 4 alternating user/assistant messages.",
+  "split_seed": 20261220,
+  "split_method": "Preserve all v2.2.1 split assignments; only revise wording in examples 276, 280, and 282.",
+  "split_counts": {
+    "train": 227,
+    "valid": 29,
+    "test": 27
+  },
+  "format": "MLX-LM chat JSONL",
+  "purpose": "Experimental assistant behaviour, not general factual knowledge.",
+  "validation": {
+    "all_examples_unique": true,
+    "no_exact_duplicates_in_new_additions": true,
+    "no_exact_overlap_between_splits": true,
+    "jsonl_structure_valid": true,
+    "all_new_additions_are_genuine_multiturn": true,
+    "v2_2_1_examples_preserved_except_targeted_wording_updates": true,
+    "targeted_examples_present_in_review_and_split_files": true
+  },
+  "status": "Review package only. No training run performed.",
+  "revision_notes": [
+    "Refined example 276 to require checking actual walking routes and verifying quiet seating and Wi-Fi rather than assuming these details.",
+    "Refined example 280 to use the device local time zone only when reliably detectable, ask for the first reminder date, and confirm the schedule before creation.",
+    "Refined example 282 to require exact appointment dates and time zone before checking live availability, while retaining the fallback and booking confirmation safeguards."
+  ]
+}
