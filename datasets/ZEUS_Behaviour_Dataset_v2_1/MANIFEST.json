@@ -1,0 +1,15 @@
+{
+  "dataset": "ZEUS Behaviour Dataset v2.1",
+  "total_conversations": 206,
+  "identity_expansion": 16,
+  "previous_dataset_conversations": 190,
+  "split_seed": 42,
+  "split_counts": {
+    "train": 165,
+    "valid": 21,
+    "test": 20
+  },
+  "format": "MLX-LM chat JSONL",
+  "purpose": "Experimental assistant behaviour: identity, instruction-following, planning, permission, and reliability. Not a factual knowledge dataset.",
+  "status": "Review dataset only. No training run performed."
+}
